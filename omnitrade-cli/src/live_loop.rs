@@ -17,6 +17,8 @@ use tracing::{error, info, trace, warn};
 use crate::kill_switch;
 use crate::status::StatusWriter;
 
+#[cfg(test)]
+mod regression_tests;
 mod risk;
 #[cfg(test)]
 mod risk_tests;
@@ -27,8 +29,8 @@ mod test_support;
 mod tests;
 
 pub(crate) use risk::{
-    account_equity, bewertungs_waehrung, check_liquidation_distance, held_base, split_symbol,
-    valid_mainnet_cap, ExposureLimit, LongOnlyGuard,
+    ExposureLimit, LongOnlyGuard, account_equity, bewertungs_waehrung, check_liquidation_distance,
+    held_base, split_symbol, valid_mainnet_cap,
 };
 
 /// Maximale Anzahl Kerzen, die für die Skript-Auswertung vorgehalten werden.
@@ -391,9 +393,9 @@ pub async fn live_loop(
         .await
         {
             Ok(order) => {
-                info!("Order filled: {:?}", order);
+                info!("Order placed: {:?}", order);
                 let side_name = if side == Side::Buy { "buy" } else { "sell" };
-                status.record_order(side_name, order_quantity, candle.close, "placed", "");
+                status.record_order(side_name, order.quantity, candle.close, "placed", "");
                 flush_status(status);
             }
             Err(e) => {
@@ -495,10 +497,10 @@ pub(crate) async fn place_order_guarded(
     // Abrechnungswaehrung des Instruments; `None` = Quote des Symbols.
     settle_currency: Option<&str>,
     exposure: Option<&mut ExposureLimit>,
-    long_only: Option<&mut LongOnlyGuard>,
+    mut long_only: Option<&mut LongOnlyGuard>,
 ) -> Result<omnitrade_core::Order, LiveLoopError> {
     // Create mock order for risk checking
-    let mock_order = omnitrade_core::Order {
+    let mut mock_order = omnitrade_core::Order {
         id: 0,
         symbol: order_req.symbol.clone(),
         side: order_req.side,
@@ -578,15 +580,36 @@ pub(crate) async fn place_order_guarded(
     let equity = account_equity(&balances, &base, waehrung, current_price, &position);
 
     let held = held_base(&balances, &base, &position);
+    let mut effective_quantity = order_req.quantity;
+    if order_req.side == Side::Sell && !position.is_perpetual {
+        if let Some(guard) = long_only.as_deref_mut() {
+            effective_quantity = guard.sellable_quantity(order_req.quantity, held);
+            if effective_quantity <= 0.0 {
+                return Err(LiveLoopError::RiskViolation(
+                    "Long-only-Lauf: keine eigene Menge zum Verkaufen".to_string(),
+                ));
+            }
+            if effective_quantity < order_req.quantity {
+                info!(
+                    requested = order_req.quantity,
+                    capped = effective_quantity,
+                    "Verkaufsmenge auf den eigenen Laufbestand begrenzt"
+                );
+            }
+        }
+    }
+    mock_order.quantity = effective_quantity;
+    let mut adjusted_request = order_req.clone();
+    adjusted_request.quantity = effective_quantity;
     // Long-only zuerst: sie gilt unabhaengig davon, ob ein Deckel gesetzt ist.
     if let Some(guard) = long_only {
         guard
-            .check(order_req.side, order_req.quantity, held)
+            .check(order_req.side, effective_quantity, held)
             .map_err(LiveLoopError::RiskViolation)?;
     }
     if let Some(limit) = exposure {
         limit
-            .check(order_req.side, order_req.quantity, current_price, held)
+            .check(order_req.side, effective_quantity, current_price, held)
             .map_err(LiveLoopError::RiskViolation)?;
     }
     let account = SimpleAccount {
@@ -623,7 +646,7 @@ pub(crate) async fn place_order_guarded(
 
     // Risk check passed; submit order to exchange
     exchange_trading
-        .place_order(order_req)
+        .place_order(&adjusted_request)
         .await
         .map_err(|e| LiveLoopError::ExchangeError(e.to_string()))
 }

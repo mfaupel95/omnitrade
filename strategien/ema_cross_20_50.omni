@@ -1,1 +1,2 @@
-if ema(20) > ema(50) { buy() } else { sell() }
+if ema(20) > ema(50) && prev(ema(20)) <= prev(ema(50)) { buy() }
+else { if ema(20) < ema(50) && prev(ema(20)) >= prev(ema(50)) { sell() } }
