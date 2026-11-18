@@ -275,7 +275,7 @@ mod tests {
     fn btc_swap() -> Instrument {
         Instrument::parse(&json!({
             "instId": "BTC-USDT-SWAP", "instType": "SWAP", "ctVal": "0.01",
-            "lotSz": "0.01", "minSz": "0.01",
+            "ctValCcy": "BTC", "lotSz": "0.01", "minSz": "0.01",
         }))
         .expect("fixture parses")
     }
@@ -291,7 +291,7 @@ mod tests {
         // Gemessen an eea.okx.com: ctVal in der Base (ctValCcy=SOL).
         Instrument::parse(&json!({
             "instId": "SOL-USD_UM_XPERP-310404", "instType": "FUTURES", "ctVal": "0.01",
-            "lotSz": "1", "minSz": "1",
+            "ctValCcy": "SOL", "lotSz": "1", "minSz": "1",
         }))
         .expect("fixture parses")
     }
@@ -489,38 +489,29 @@ mod tests {
         assert!(!is_contract_id("BTC-USDC"));
     }
 
-    /// Echter Demo-End-to-End-Test: XPERP-Instrument laden (braucht Env-Variablen
-    /// OKX_DEMO_API_KEY/SECRET/PASSPHRASE und OKX_REST_BASE=https://eea.okx.com).
-    /// Wird nur ausgeführt, wenn alle Env-Variablen gesetzt sind.
+    /// Optionaler Netzwerk-Smoke-Test für öffentliche lineare Instrumentmetadaten.
+    /// Nur manuell mit `--ignored` und `OKX_REST_BASE` ausführen; keine Konten-/Orderschnittstelle.
     #[test]
-    #[ignore]
-    fn demo_xperp_load_instrument() {
+    #[ignore = "erfordert explizite Netzwerkfreigabe und OKX_REST_BASE"]
+    fn public_linear_swap_load_instrument() {
         use crate::{ApiCredentials, Network, OkxRestClient};
-        let key = std::env::var("OKX_DEMO_API_KEY").ok();
-        let secret = std::env::var("OKX_DEMO_API_SECRET").ok();
-        let pass = std::env::var("OKX_DEMO_API_PASSPHRASE").ok();
         let base = std::env::var("OKX_REST_BASE").ok();
-        let (Some(key), Some(secret), Some(pass), Some(base)) = (key, secret, pass, base) else {
-            eprintln!("Demo-Env nicht gesetzt, Test übersprungen");
+        let Some(base) = base else {
+            eprintln!("OKX_REST_BASE fehlt, Test übersprungen");
             return;
         };
-        eprintln!(
-            "DEBUG_TEST: key={}... secret={}... pass={}... base={}",
-            &key[..8.min(key.len())],
-            &secret[..8.min(secret.len())],
-            &pass[..8.min(pass.len())],
-            base
+        let creds = ApiCredentials::new(
+            "public-metadata-test".to_string(),
+            "public-metadata-test".to_string(),
+            Network::Testnet,
         );
-        let creds = ApiCredentials::new(key, secret, Network::Testnet);
-        let mut client = OkxRestClient::new(creds, pass).expect("client");
+        let mut client =
+            OkxRestClient::new(creds, "public-metadata-test".to_string()).expect("client");
         client = client.with_base_url(base);
-        eprintln!("DEBUG_TEST: calling load_instrument with BTC-USD-261030, Futures");
-        let inst =
-            tokio_test::block_on(client.load_instrument("BTC-USD-261030", InstType::Futures))
-                .expect("load_instrument");
-        assert_eq!(inst.inst_type, InstType::Futures);
+        let inst = tokio_test::block_on(client.load_instrument("BTC-USDT-SWAP", InstType::Swap))
+            .expect("load_instrument");
+        assert_eq!(inst.inst_type, InstType::Swap);
         assert!(inst.inst_type.is_contract_based());
-        eprintln!("ct_val={}", inst.ct_val);
         assert!(inst.ct_val > 0.0);
         eprintln!("OK: geladen {} ctVal={}", inst.inst_id, inst.ct_val);
     }
@@ -530,7 +521,7 @@ mod tests {
         // Arrange: 3 Kontrakte long, ctVal 0.0001 -> 0.0003 BTC
         let inst = Instrument::parse(&json!({
             "instId": "BTC-USD_UM_XPERP-310404", "instType": "FUTURES", "ctVal": "0.0001",
-            "lotSz": "1", "minSz": "1",
+            "ctValCcy": "BTC", "lotSz": "1", "minSz": "1",
         }))
         .expect("fixture parses");
         let data = [json!({

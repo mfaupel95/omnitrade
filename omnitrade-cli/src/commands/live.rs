@@ -369,7 +369,9 @@ fn okx_region_is_eea() -> Result<bool, Box<dyn std::error::Error>> {
 
 /// Erkennt kontraktbasierte OKX-Symbole: SWAP (`BTC-USDT-SWAP`), XPERP
 /// (`BTC-USD_UM_XPERP-310404`) und datierte Futures (`BTC-USD_UM-261030`).
-/// Die Regel steht EINMAL im Exchange-Crate.
+/// Syntaktische Erkennung; `Instrument::parse` weist inverse, nicht in Base
+/// denominierte Kontrakte anhand der öffentlichen Metadaten fail-closed ab.
+/// Die Erkennungsregel steht EINMAL im Exchange-Crate.
 fn is_contract_symbol(symbol: &str) -> bool {
     omnitrade_exchange::okx::instrument::is_contract_id(symbol)
 }

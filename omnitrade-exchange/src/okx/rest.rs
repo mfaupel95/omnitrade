@@ -267,9 +267,13 @@ fn is_contract_order(client: &OkxRestClient, symbol: &str) -> Result<bool, Excha
         .unwrap_or_else(|| is_contract_id(symbol)))
 }
 
+fn normalize_symbol(symbol: &str) -> String {
+    symbol.to_ascii_uppercase()
+}
+
 fn normalize_order_request(req: &OrderRequest) -> OrderRequest {
     let mut normalized = req.clone();
-    normalized.symbol = req.symbol.to_ascii_uppercase();
+    normalized.symbol = normalize_symbol(&req.symbol);
     normalized
 }
 
@@ -336,6 +340,7 @@ impl ExchangeTrading for OkxRestClient {
     }
 
     async fn cancel_order(&self, order_id: &str, symbol: &str) -> Result<(), ExchangeError> {
+        let symbol = normalize_symbol(symbol);
         let body = json!({"instId": symbol, "ordId": order_id});
         self.call(Method::POST, "/api/v5/trade/cancel-order", Some(&body))
             .await
@@ -366,9 +371,10 @@ impl ExchangeTrading for OkxRestClient {
         order_id: &str,
         symbol: &str,
     ) -> Result<Option<Order>, ExchangeError> {
+        let symbol = normalize_symbol(symbol);
         let path = format!(
             "/api/v5/trade/order?instId={}&ordId={}",
-            urlencoding::encode(symbol),
+            urlencoding::encode(&symbol),
             urlencoding::encode(order_id)
         );
         match self.call(Method::GET, &path, None).await {
@@ -530,6 +536,7 @@ mod tests {
     fn order_request_symbol_is_normalized_for_exchange_calls() {
         let request = OrderRequest::market("btc-usdc".into(), Side::Sell, 0.0002);
 
+        assert_eq!(normalize_symbol("btc-usdc"), "BTC-USDC");
         assert_eq!(normalize_order_request(&request).symbol, "BTC-USDC");
     }
 

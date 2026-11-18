@@ -45,9 +45,7 @@ impl InstType {
 /// Datierter Terminkontrakt an der ID: das letzte Segment nach `-` ist ein
 /// Datum `YYMMDD`. Beispiele: `BTC-USD_UM-261030`, `BTC-USD-261030`.
 ///
-/// Auf dem EEA-Demokonto ist dies der EINZIGE handelbare Kontrakttyp: SWAP
-/// antwortet mit `50124` (kein Handelsrecht) und XPERP-Instrumente fehlen dort
-/// ganz (`51001`). Gemessen am 21.10.2026.
+/// Erkennt nur die ID-Form; daraus folgt keine Handelsfreigabe.
 #[must_use]
 pub fn is_dated_future(inst_id: &str) -> bool {
     match inst_id.rsplit_once('-') {
@@ -100,6 +98,8 @@ pub struct Instrument {
 
 impl Instrument {
     /// Liest ein Instrument-Objekt aus der Antwort von `/public/instruments`.
+    /// Kontraktumrechnungen setzen eine Menge in Basiswährung voraus; deshalb
+    /// akzeptiert der Adapter nur Kontrakte mit `ctValCcy` gleich der Basiswährung.
     ///
     /// # Errors
     /// `ApiError`, wenn Pflichtfelder fehlen, nicht lesbar sind oder der Typ unbekannt ist.
@@ -119,6 +119,15 @@ impl Instrument {
             InstType::Swap | InstType::Futures => number_field(v, "ctVal")?,
             InstType::Spot => 1.0,
         };
+        if inst_type.is_contract_based() {
+            let ct_val_ccy = text_field(v, "ctValCcy")?;
+            let base_ccy = inst_id.split('-').next().unwrap_or_default();
+            if !ct_val_ccy.eq_ignore_ascii_case(base_ccy) {
+                return Err(ExchangeError::ApiError(format!(
+                    "{inst_id}: ctValCcy {ct_val_ccy} ist nicht die Basiswährung {base_ccy}; nur in Basiswährung denominierte Kontrakte werden unterstützt"
+                )));
+            }
+        }
         // `settleCcy` ist die Abrechnungswaehrung des Kontrakts (XPERP: USDC, obwohl
         // das Symbol `USD` traegt). Fehlt sie, bleibt es bei `None` — der Aufrufer
         // rechnet dann wie bisher mit der Quote des Symbols.
@@ -263,6 +272,18 @@ mod tests {
     }
 
     #[test]
+    fn accepts_base_value_currency_case_insensitively() {
+        let payload = serde_json::json!({
+            "instId": "BTC-USDT-SWAP", "instType": "SWAP", "ctVal": "0.01",
+            "ctValCcy": "btc", "lotSz": "0.01", "minSz": "0.01",
+        });
+
+        let inst = Instrument::parse(&payload).expect("base-valued contract parses");
+        assert_eq!(inst.inst_id, "BTC-USDT-SWAP");
+        assert_eq!(inst.ct_val, 0.01);
+    }
+
+    #[test]
     fn spot_quantity_rounds_down_to_lot_size() {
         let inst = btc_spot();
         let rounded = inst
@@ -342,6 +363,21 @@ mod tests {
         assert!((inst.contracts_to_base(5.0) - 0.05).abs() < 1e-12);
     }
 
+    #[test]
+    fn inverse_contract_with_quote_valued_contracts_is_rejected() {
+        let inverse = serde_json::json!({
+            "instId": "BTC-USD-SWAP", "instType": "SWAP", "ctVal": "100",
+            "ctValCcy": "USD", "lotSz": "1", "minSz": "1", "ctType": "inverse",
+        });
+
+        match Instrument::parse(&inverse) {
+            Err(ExchangeError::ApiError(message)) => {
+                assert!(message.contains("nicht die Basiswährung"));
+            }
+            other => panic!("expected inverse-conversion rejection, got {other:?}"),
+        }
+    }
+
     /// Echte Antwort von `eea.okx.com/api/v5/public/instruments?instType=FUTURES&instId=BTC-USD_UM_XPERP-310404`.
     fn btc_xperp() -> Instrument {
         let json = serde_json::json!({
@@ -381,10 +417,29 @@ mod tests {
     fn rejects_payload_with_missing_or_zero_fields() {
         let missing = serde_json::json!({"instId": "X-SWAP", "instType": "SWAP"});
         assert!(Instrument::parse(&missing).is_err());
+        let missing_ct_val_ccy = serde_json::json!({
+            "instId": "BTC-USDT-SWAP", "instType": "SWAP", "ctVal": "0.01",
+            "lotSz": "0.01", "minSz": "0.01",
+        });
+        assert!(matches!(
+            Instrument::parse(&missing_ct_val_ccy),
+            Err(ExchangeError::ApiError(message)) if message.contains("ctValCcy")
+        ));
         let zero = serde_json::json!({
-            "instId": "X-SWAP", "instType": "SWAP", "ctVal": "0", "lotSz": "1", "minSz": "1",
+            "instId": "X-SWAP", "instType": "SWAP", "ctVal": "0", "ctValCcy": "X",
+            "lotSz": "1", "minSz": "1",
         });
         assert!(Instrument::parse(&zero).is_err());
+        let zero_lot = serde_json::json!({
+            "instId": "X-SWAP", "instType": "SWAP", "ctVal": "1", "ctValCcy": "X",
+            "lotSz": "0", "minSz": "1",
+        });
+        assert!(Instrument::parse(&zero_lot).is_err());
+        let zero_minimum = serde_json::json!({
+            "instId": "X-SWAP", "instType": "SWAP", "ctVal": "1", "ctValCcy": "X",
+            "lotSz": "1", "minSz": "0",
+        });
+        assert!(Instrument::parse(&zero_minimum).is_err());
     }
 
     /// Datierter Terminkontrakt: das letzte Segment ist ein Datum YYMMDD.
