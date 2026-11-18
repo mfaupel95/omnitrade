@@ -112,7 +112,7 @@ impl Instrument {
             other => {
                 return Err(ExchangeError::ApiError(format!(
                     "{inst_id}: unbekannter instType '{other}'"
-                )))
+                )));
             }
         };
         let ct_val = match inst_type {
@@ -183,6 +183,33 @@ impl Instrument {
         Ok(contracts)
     }
 
+    /// Spot-Basismenge, abgerundet auf `lot_sz`; lehnt Mengen unter `min_sz` ab.
+    ///
+    /// # Errors
+    /// `InvalidRequest` bei Kontraktinstrumenten, ungültiger Menge oder unterschrittenem Minimum.
+    pub fn base_to_spot_lots(&self, base_qty: f64) -> Result<f64, ExchangeError> {
+        if !matches!(self.inst_type, InstType::Spot) {
+            return Err(ExchangeError::InvalidRequest(format!(
+                "{}: Spot-Lot-Rundung nur für SPOT",
+                self.inst_id
+            )));
+        }
+        if !base_qty.is_finite() || base_qty <= 0.0 {
+            return Err(ExchangeError::InvalidRequest(
+                "Quantity must be positive".to_string(),
+            ));
+        }
+        let steps = (base_qty / self.lot_sz + ROUNDING_EPS).floor();
+        let quantity = steps * self.lot_sz;
+        if quantity + self.lot_sz * ROUNDING_EPS < self.min_sz {
+            return Err(ExchangeError::InvalidRequest(format!(
+                "{}: Spot-Menge {base_qty} ergibt {quantity}, Minimum ist {}",
+                self.inst_id, self.min_sz
+            )));
+        }
+        Ok(quantity)
+    }
+
     /// Kontrakte → Basiswährung. Für SWAP und XPERP (ctVal ist bei beiden in der Base).
     #[must_use]
     pub fn contracts_to_base(&self, contracts: f64) -> f64 {
@@ -217,6 +244,13 @@ mod tests {
         Instrument::parse(&json).expect("fixture parses")
     }
 
+    fn btc_spot() -> Instrument {
+        let json = serde_json::json!({
+            "instId": "BTC-USDC", "instType": "SPOT", "lotSz": "0.00000001", "minSz": "0.00001",
+        });
+        Instrument::parse(&json).expect("fixture parses")
+    }
+
     #[test]
     fn parses_swap_fields_from_okx_payload() {
         // Arrange + Act
@@ -226,6 +260,25 @@ mod tests {
         assert_eq!(inst.ct_val, 0.01);
         assert_eq!(inst.lot_sz, 0.01);
         assert_eq!(inst.min_sz, 0.01);
+    }
+
+    #[test]
+    fn spot_quantity_rounds_down_to_lot_size() {
+        let inst = btc_spot();
+        let rounded = inst
+            .base_to_spot_lots(0.00019792008)
+            .expect("valid spot size");
+        assert!((rounded - 0.00019792).abs() < 1e-15);
+        assert!(rounded <= 0.00019792008);
+    }
+
+    #[test]
+    fn spot_quantity_below_minimum_is_rejected() {
+        let inst = btc_spot();
+        assert!(matches!(
+            inst.base_to_spot_lots(0.000009999),
+            Err(ExchangeError::InvalidRequest(_))
+        ));
     }
 
     #[test]

@@ -11,12 +11,13 @@ use std::time::Duration;
 
 use omnitrade_core::{Order, OrderStatus, OrderType, Side, TimeInForce};
 use reqwest::Method;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::credentials::{ApiCredentials, Network};
 use crate::error::ExchangeError;
-use crate::okx::signing::{iso_timestamp, OkxSigner};
-use crate::okx::swap_client::{is_contract_id, InstrumentCache};
+use crate::okx::instrument::{InstType, Instrument};
+use crate::okx::signing::{OkxSigner, iso_timestamp};
+use crate::okx::swap_client::{InstrumentCache, is_contract_id};
 use crate::trading::{Account, AccountBalance, ExchangeTrading, OrderRequest, PositionSnapshot};
 
 const BASE_URL: &str = "https://www.okx.com";
@@ -225,9 +226,58 @@ fn parse_balance(data: &[Value]) -> Account {
     Account { balances }
 }
 
+fn spot_order_body(
+    req: &OrderRequest,
+    inst: &Instrument,
+    ord_type: &str,
+    px: Option<f64>,
+) -> Result<(Value, f64), ExchangeError> {
+    if !matches!(inst.inst_type, InstType::Spot) || !inst.inst_id.eq_ignore_ascii_case(&req.symbol)
+    {
+        return Err(ExchangeError::InvalidRequest(format!(
+            "{}: passende SPOT-Instrumentregeln fehlen",
+            req.symbol
+        )));
+    }
+    let quantity = inst.base_to_spot_lots(req.quantity)?;
+    let size = crate::okx::swap::format_contracts(quantity, inst.lot_sz);
+    let mut body = json!({
+        "instId": inst.inst_id,
+        "tdMode": "cash",
+        "side": if req.side == Side::Buy { "buy" } else { "sell" },
+        "ordType": ord_type,
+        "sz": size,
+    });
+    if let Some(price) = px {
+        body["px"] = json!(price.to_string());
+    } else {
+        body["tgtCcy"] = json!("base_ccy");
+    }
+    Ok((body, quantity))
+}
+
+fn is_contract_order(client: &OkxRestClient, symbol: &str) -> Result<bool, ExchangeError> {
+    let instruments = client
+        .instruments
+        .read()
+        .map_err(|_| ExchangeError::ApiError("Instrument-Cache nicht verfügbar".to_string()))?;
+    Ok(instruments
+        .get(symbol)
+        .map(|inst| inst.inst_type.is_contract_based())
+        .unwrap_or_else(|| is_contract_id(symbol)))
+}
+
+fn normalize_order_request(req: &OrderRequest) -> OrderRequest {
+    let mut normalized = req.clone();
+    normalized.symbol = req.symbol.to_ascii_uppercase();
+    normalized
+}
+
 #[async_trait::async_trait]
 impl ExchangeTrading for OkxRestClient {
     async fn place_order(&self, req: &OrderRequest) -> Result<Order, ExchangeError> {
+        let normalized_req = normalize_order_request(req);
+        let req = &normalized_req;
         if req.quantity <= 0.0 {
             return Err(ExchangeError::InvalidRequest(
                 "Quantity must be positive".to_string(),
@@ -239,42 +289,22 @@ impl ExchangeTrading for OkxRestClient {
             (OrderType::Limit, _) => {
                 return Err(ExchangeError::InvalidRequest(
                     "Limit orders require price".to_string(),
-                ))
+                ));
             }
             (other, _) => {
                 return Err(ExchangeError::InvalidRequest(format!(
                     "OKX: Ordertyp {other:?} wird nicht unterstützt"
-                )))
+                )));
             }
         };
-        let body = {
-                // Prefer cached instrument type; fall back to symbol heuristic.
-                let is_contract = self
-                    .instruments
-                    .read()
-                    .ok()
-                    .and_then(|c| c.get(&req.symbol).cloned())
-                    .map(|i| i.inst_type.is_contract_based())
-                    .unwrap_or_else(|| is_contract_id(&req.symbol));
-                if is_contract {
-                    self.swap_order_body(req, px)?
-                } else {
-                    let mut body = json!({
-                        "instId": req.symbol,
-                        "tdMode": "cash",
-                        "side": if req.side == Side::Buy { "buy" } else { "sell" },
-                        "ordType": ord_type,
-                        "sz": req.quantity.to_string(),
-                    });
-                    if let Some(price) = px {
-                        body["px"] = json!(price.to_string());
-                    } else {
-                        // Without this, market buy's size is read as quote currency.
-                        body["tgtCcy"] = json!("base_ccy");
-                    }
-                    body
-                }
-            };
+        let (body, order_quantity) = {
+            if is_contract_order(self, &req.symbol)? {
+                self.swap_order_body(req, px)?
+            } else {
+                let inst = self.spot_instrument(&req.symbol).await?;
+                spot_order_body(req, &inst, ord_type, px)?
+            }
+        };
         let data = self
             .call(Method::POST, "/api/v5/trade/order", Some(&body))
             .await?;
@@ -296,7 +326,7 @@ impl ExchangeTrading for OkxRestClient {
             time_in_force: TimeInForce::GTC,
             price: px.unwrap_or(0.0),
             stop_price: 0.0,
-            quantity: req.quantity,
+            quantity: order_quantity,
             filled_quantity: 0.0,
             status: OrderStatus::New,
             created_at_ms: now,
@@ -477,6 +507,80 @@ mod tests {
         assert_eq!(account.balances["USDT"].free, 100.5);
         assert_eq!(account.balances["USDT"].total(), 105.0);
         assert_eq!(account.balances["BTC"].total(), 0.0);
+    }
+
+    #[test]
+    fn spot_order_body_floors_quantity_to_instrument_lot_size() {
+        let instrument = crate::okx::instrument::Instrument::parse(&json!({
+            "instId": "BTC-USDC", "instType": "SPOT", "lotSz": "0.00000001", "minSz": "0.00001",
+        }))
+        .expect("instrument fixture");
+        let request = OrderRequest::market("btc-usdc".into(), Side::Sell, 0.00019792008);
+
+        let (body, quantity) =
+            spot_order_body(&request, &instrument, "market", None).expect("valid spot order");
+
+        assert_eq!(body["sz"], "0.00019792");
+        assert_eq!(body["tgtCcy"], "base_ccy");
+        assert_eq!(body["instId"], "BTC-USDC");
+        assert!((quantity - 0.00019792).abs() < 1e-15);
+    }
+
+    #[test]
+    fn order_request_symbol_is_normalized_for_exchange_calls() {
+        let request = OrderRequest::market("btc-usdc".into(), Side::Sell, 0.0002);
+
+        assert_eq!(normalize_order_request(&request).symbol, "BTC-USDC");
+    }
+
+    #[test]
+    fn spot_limit_order_body_keeps_price_without_market_target() {
+        let instrument = Instrument::parse(&json!({
+            "instId": "BTC-USDC", "instType": "SPOT", "lotSz": "0.00000001", "minSz": "0.00001",
+        }))
+        .expect("instrument fixture");
+        let request = OrderRequest::limit("BTC-USDC".into(), Side::Sell, 0.0002, 50_000.0);
+
+        let (body, _) =
+            spot_order_body(&request, &instrument, "limit", Some(50_000.0)).expect("limit order");
+
+        assert_eq!(body["px"], "50000");
+        assert_eq!(body["sz"], "0.00020000");
+        assert!(body.get("tgtCcy").is_none());
+    }
+
+    #[test]
+    fn poisoned_instrument_cache_returns_error_instead_of_guessing() {
+        let client = client(Network::Testnet).expect("client");
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = client.instruments.write().expect("cache lock");
+            panic!("poison cache for test");
+        }));
+        assert!(poisoned.is_err());
+        assert!(matches!(
+            is_contract_order(&client, "BTC-USDC"),
+            Err(ExchangeError::ApiError(message)) if message.contains("Cache")
+        ));
+    }
+
+    #[tokio::test]
+    async fn place_order_rejects_spot_quantity_below_minimum_before_request() {
+        let client = client(Network::Testnet).expect("client");
+        let instrument = Instrument::parse(&json!({
+            "instId": "BTC-USDC", "instType": "SPOT", "lotSz": "0.00000001", "minSz": "0.00001",
+        }))
+        .expect("instrument fixture");
+        client
+            .instruments
+            .write()
+            .expect("cache lock")
+            .insert("BTC-USDC".to_string(), instrument);
+        let request = OrderRequest::market("BTC-USDC".into(), Side::Sell, 0.000009999);
+
+        assert!(matches!(
+            client.place_order(&request).await,
+            Err(ExchangeError::InvalidRequest(_))
+        ));
     }
 
     #[tokio::test]

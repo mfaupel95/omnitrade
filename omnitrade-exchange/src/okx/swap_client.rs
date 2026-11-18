@@ -96,6 +96,21 @@ fn cache_poisoned() -> ExchangeError {
     ExchangeError::ApiError("Instrument-Cache nicht verfügbar".to_string())
 }
 
+fn validate_loaded_instrument(
+    inst: Instrument,
+    expected: InstType,
+) -> Result<Instrument, ExchangeError> {
+    if inst.inst_type != expected {
+        return Err(ExchangeError::InvalidRequest(format!(
+            "{}: OKX returned {}, expected {}",
+            inst.inst_id,
+            inst.inst_type.as_api_str(),
+            expected.as_api_str()
+        )));
+    }
+    Ok(inst)
+}
+
 impl OkxRestClient {
     /// Lädt die Handelsregeln eines Instruments und merkt sie für die Umrechnung vor.
     ///
@@ -116,6 +131,7 @@ impl OkxRestClient {
             .first()
             .ok_or_else(|| ExchangeError::ApiError(format!("{inst_id}: Instrument unbekannt")))
             .and_then(Instrument::parse)?;
+        let inst = validate_loaded_instrument(inst, inst_type)?;
         self.instruments
             .write()
             .map_err(|_| cache_poisoned())?
@@ -183,6 +199,28 @@ impl OkxRestClient {
             })
     }
 
+    /// Liefert Spot-Regeln aus dem Cache oder lädt sie einmal öffentlich nach.
+    pub(crate) async fn spot_instrument(&self, inst_id: &str) -> Result<Instrument, ExchangeError> {
+        let cached = self
+            .instruments
+            .read()
+            .map_err(|_| cache_poisoned())?
+            .get(inst_id)
+            .cloned();
+        let inst = match cached {
+            Some(inst) => inst,
+            None => self.load_instrument(inst_id, InstType::Spot).await?,
+        };
+        if matches!(inst.inst_type, InstType::Spot) {
+            Ok(inst)
+        } else {
+            Err(ExchangeError::InvalidRequest(format!(
+                "{inst_id}: erwartetes SPOT-Instrument, Cache enthält {}",
+                inst.inst_type.as_api_str()
+            )))
+        }
+    }
+
     /// Baut den Order-Body für SWAP/XPERP. Die Menge wird auf Kontrakte gerundet, bevor sie
     /// den Adapter verlässt. quantity ist bei BEIDEN Instrumentklassen die Base-Währung;
     /// die Umrechnung läuft über ctVal (bei XPERP ist ctValCcy die Base, gemessen an
@@ -192,11 +230,14 @@ impl OkxRestClient {
         &self,
         req: &OrderRequest,
         px: Option<f64>,
-    ) -> Result<Value, ExchangeError> {
+    ) -> Result<(Value, f64), ExchangeError> {
         let inst = self.swap_instrument(&req.symbol)?;
         let contracts = inst.base_to_contracts(req.quantity)?;
         let text = swap::format_contracts(contracts, inst.lot_sz);
-        Ok(swap::order_body(req, &text, px))
+        Ok((
+            swap::order_body(req, &text, px),
+            inst.contracts_to_base(contracts),
+        ))
     }
 
     /// Liest die Position eines SWAP-Instruments (`/account/positions`).
@@ -239,6 +280,13 @@ mod tests {
         .expect("fixture parses")
     }
 
+    fn btc_spot() -> Instrument {
+        Instrument::parse(&json!({
+            "instId": "BTC-USDC", "instType": "SPOT", "lotSz": "0.00000001", "minSz": "0.00001",
+        }))
+        .expect("fixture parses")
+    }
+
     fn sol_xperp() -> Instrument {
         // Gemessen an eea.okx.com: ctVal in der Base (ctValCcy=SOL).
         Instrument::parse(&json!({
@@ -258,6 +306,34 @@ mod tests {
             .expect("lock")
             .insert(inst.inst_id.clone(), inst.clone());
         client
+    }
+
+    #[tokio::test]
+    async fn spot_instrument_returns_cached_spot_rules() {
+        let client = seeded_client(&btc_spot());
+        let inst = client
+            .spot_instrument("BTC-USDC")
+            .await
+            .expect("cached spot rules");
+        assert_eq!(inst.lot_sz, 0.00000001);
+        assert_eq!(inst.min_sz, 0.00001);
+    }
+
+    #[tokio::test]
+    async fn spot_instrument_rejects_cached_contract_rules() {
+        let client = seeded_client(&btc_swap());
+        assert!(matches!(
+            client.spot_instrument("BTC-USDT-SWAP").await,
+            Err(ExchangeError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_loaded_instrument_with_unexpected_type() {
+        assert!(matches!(
+            validate_loaded_instrument(btc_swap(), InstType::Spot),
+            Err(ExchangeError::InvalidRequest(_))
+        ));
     }
 
     #[test]
@@ -292,7 +368,7 @@ mod tests {
         use omnitrade_core::Side;
         let client = seeded_client(&sol_xperp());
         // 0.19 SOL / ctVal 0.01 SOL = 19 Kontrakte
-        let body = client
+        let (body, _) = client
             .swap_order_body(
                 &OrderRequest::market("SOL-USD_UM_XPERP-310404".into(), Side::Buy, 0.19),
                 None,
@@ -303,13 +379,26 @@ mod tests {
         assert_eq!(body["side"], "buy");
         // SWAP bleibt unverändert: 0.05 BTC / ctVal 0.01 = 5 Kontrakte
         let client = seeded_client(&btc_swap());
-        let body = client
+        let (body, _) = client
             .swap_order_body(
                 &OrderRequest::market("BTC-USDT-SWAP".into(), Side::Buy, 0.05),
                 None,
             )
             .expect("order body");
         assert_eq!(body["sz"], "5.00");
+    }
+
+    #[test]
+    fn swap_order_body_reports_floored_base_quantity() {
+        use omnitrade_core::Side;
+        let client = seeded_client(&btc_swap());
+        let (_, quantity) = client
+            .swap_order_body(
+                &OrderRequest::market("BTC-USDT-SWAP".into(), Side::Buy, 0.014999),
+                None,
+            )
+            .expect("valid order");
+        assert!((quantity - 0.0149).abs() < 1e-15);
     }
 
     #[test]
