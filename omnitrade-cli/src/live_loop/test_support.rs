@@ -61,6 +61,7 @@ pub(crate) struct MockTrading {
     /// Unabhaengig davon, was dieser Lauf selbst geordert hat - genau das ist
     /// der Punkt beim Buchabgleich.
     pub(crate) pos_qty: f64,
+    pub(crate) is_perpetual: bool,
     /// Waehrung, in der das Konto seinen Bestand fuehrt (Standard USDT).
     /// XPERP-Konten fuehren USDC, waehrend das Symbol `USD` sagt.
     pub(crate) waehrung: &'static str,
@@ -140,7 +141,7 @@ impl ExchangeTrading for MockTrading {
             (Some(1.0), Some(1_000.0))
         };
         Ok(omnitrade_exchange::PositionSnapshot {
-            is_perpetual: true,
+            is_perpetual: self.is_perpetual,
             base_qty: self.pos_qty,
             unrealized_pnl: upl,
             liq_price: liq,
@@ -285,6 +286,7 @@ impl Harness {
             usdt,
             btc: 0.0,
             pos_qty: self.pos_qty,
+            is_perpetual: true,
             waehrung: self.konto_waehrung,
             pos_upl: Arc::new(Mutex::new((self.upl_reihe.clone(), 0))),
             placed: self.placed.clone(),
@@ -338,6 +340,7 @@ pub(crate) fn trading_with(usdt: f64, btc: f64) -> MockTrading {
         usdt: Some(usdt),
         btc,
         pos_qty: 0.0,
+        is_perpetual: true,
         waehrung: "USDT",
         pos_upl: Arc::default(),
         placed: Arc::default(),

@@ -186,6 +186,19 @@ impl LongOnlyGuard {
         self
     }
 
+    /// Caps a long-only sell at the amount this run owns after base-currency fees.
+    pub(crate) fn sellable_quantity(&mut self, requested: f64, held: f64) -> f64 {
+        let resume = self.resume;
+        let start = *self
+            .start_base
+            .get_or_insert_with(|| baseline_for(held, resume));
+        let run_base = held - start;
+        if !requested.is_finite() || requested <= 0.0 || !run_base.is_finite() {
+            return 0.0;
+        }
+        requested.min(run_base.max(0.0))
+    }
+
     /// `held` ist die aktuelle NETTO-Position (`held_base`).
     pub(crate) fn check(&mut self, side: Side, quantity: f64, held: f64) -> Result<(), String> {
         let resume = self.resume;

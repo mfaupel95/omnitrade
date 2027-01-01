@@ -3,7 +3,7 @@
 //! Die Werte sind bewusst fest verdrahtet: Abweichungen (Cross-Margin, Hedge-Modus,
 //! mehr als 10x) sind nicht implementiert und werden abgelehnt.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::error::ExchangeError;
 use crate::trading::OrderRequest;
@@ -78,12 +78,16 @@ pub fn check_position_mode(data: &[Value]) -> Result<(), ExchangeError> {
 /// Anzahl Nachkommastellen einer Schrittweite (`0.01` → 2).
 #[must_use]
 pub fn decimals_of(step: f64) -> usize {
-    (0..=8)
+    if !step.is_finite() || step == 0.0 {
+        return 0;
+    }
+    (0..=18)
         .find(|&d| {
-            let scaled = step * 10f64.powi(d as i32);
-            (scaled - scaled.round()).abs() < 1e-9
+            let scaled = step.abs() * 10f64.powi(d as i32);
+            let nearest = scaled.round();
+            nearest != 0.0 && (scaled - nearest).abs() <= f64::EPSILON * scaled.abs()
         })
-        .unwrap_or(8)
+        .unwrap_or(18)
 }
 
 /// Formatiert Kontrakte mit der Nachkommazahl der Schrittweite, z. B. `1.49` bei `0.01`.
@@ -150,5 +154,11 @@ mod tests {
         assert_eq!(format_contracts(5.0, 0.01), "5.00");
         assert_eq!(format_contracts(3.0, 1.0), "3");
         assert_eq!(decimals_of(0.001), 3);
+    }
+
+    #[test]
+    fn formatting_preserves_lot_steps_below_eight_decimal_places() {
+        assert_eq!(decimals_of(0.0000000001), 10);
+        assert_eq!(format_contracts(0.0000000123, 0.0000000001), "0.0000000123");
     }
 }
